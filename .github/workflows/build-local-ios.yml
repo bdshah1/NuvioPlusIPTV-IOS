@@ -1,0 +1,69 @@
+name: Build unsigned iOS app
+
+on:
+  push:
+    branches: [local-ios]
+    paths:
+      - .github/workflows/build-local-ios.yml
+
+permissions:
+  contents: read
+
+jobs:
+  unsigned:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      NUVIO_IOS_DISTRIBUTION: appstore
+      NUVIO_SUPABASE_URL: https://nuvio.invalid
+      NUVIO_SUPABASE_ANON_KEY: sb_publishable_unsigned_build_check
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk_root"
+          test -d "$sdk_root"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          ./scripts/prepare-ios-dependencies.sh
+          xcodebuild -resolvePackageDependencies -project iosApp/iosApp.xcodeproj -scheme iosApp
+      - name: Compile the unsigned app
+        run: |
+          set -euo pipefail
+          xcodebuild -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration Release \
+            -jobs 2 -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/nuvio-derived-data" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= build
+      - name: Validate and package the app and widget
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/nuvio-derived-data/Build/Products/Release-iphoneos/Nuvio.app"
+          widget="$app/PlugIns/DownloadsWidgetExtension.appex"
+          for bundle in "$app" "$widget"; do
+            plist="$bundle/Info.plist"
+            test -f "$plist"
+            executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")
+            lipo -verify_arch arm64 "$bundle/$executable"
+          done
+          mkdir -p "$RUNNER_TEMP/nuvio-package/Payload"
+          ditto "$app" "$RUNNER_TEMP/nuvio-package/Payload/Nuvio.app"
+          cd "$RUNNER_TEMP/nuvio-package"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$RUNNER_TEMP/Nuvio-unsigned.ipa"
+          unzip -tq "$RUNNER_TEMP/Nuvio-unsigned.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nuvio-unsigned-ios-arm64
+          path: ${{ runner.temp }}/Nuvio-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7

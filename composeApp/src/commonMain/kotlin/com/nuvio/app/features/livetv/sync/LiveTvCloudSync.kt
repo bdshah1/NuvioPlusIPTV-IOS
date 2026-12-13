@@ -3,6 +3,7 @@ package com.nuvio.app.features.livetv.sync
 import com.nuvio.app.features.livetv.ForkService
 import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.auth.AuthState
+import com.nuvio.app.core.network.ServerConfiguration
 import com.nuvio.app.core.network.ServerConfigurationRepository
 import com.nuvio.app.core.network.SupabaseProvider
 import com.nuvio.app.features.addons.httpRequestRaw
@@ -124,13 +125,18 @@ internal object LiveTvCloudSync {
     /** True while a saved setup is being written here, so it isn't saved straight back. */
     private var applying = false
 
-    /** Only the official Nuvio server: that is the sign-in the sync service checks. */
-    private fun isOfficialServer(): Boolean {
-        val config = ServerConfigurationRepository.active.value
+    private fun localSyncBase(config: ServerConfiguration) = config.backendUrl.trimEnd('/')
+        .takeIf { it == "https://nuvio-apps.shahus.bid" }
+        ?.plus("/functions/v1/iptv-setup-sync")
+
+    private fun isOfficialServer(config: ServerConfiguration): Boolean {
         if (config.isCustom) return false
         val host = config.backendUrl.substringAfter("://").substringBefore('/').substringBefore(':')
         return host.equals("api.nuvio.tv", ignoreCase = true)
     }
+
+    private fun supportsSetupSync(config: ServerConfiguration): Boolean =
+        localSyncBase(config) != null || isOfficialServer(config)
 
     // ------------------------------------------------------------------ start
 
@@ -142,7 +148,7 @@ internal object LiveTvCloudSync {
         com.nuvio.app.features.livetv.data.observeVpnBackupChanges {
             scope.launch { delay(8_000); if (!applying && isOn()) syncIfChanged() }
         }
-        val available = isOfficialServer()
+        val available = supportsSetupSync(ServerConfigurationRepository.active.value)
         _state.value = CloudSyncState(available = available, lastSyncMs = store.getLong(KEY_LAST_SYNC))
         if (!available) return
         // A sign-in during this session, or an account that was already signed in when the app opened.
@@ -681,7 +687,7 @@ internal object LiveTvCloudSync {
     // Take the token and its owner from one session snapshot. A round that started for the
     // previous account cannot acquire the next account's token, including on a refresh retry.
     private fun tokenFor(uid: String): String? {
-        if (!isOfficialServer()) return null
+        if (!supportsSetupSync(ServerConfigurationRepository.active.value)) return null
         val session = SupabaseProvider.client.auth.currentSessionOrNull() ?: return null
         return session.accessToken.takeIf { session.user?.id == uid && it.isNotBlank() }
     }
@@ -701,18 +707,26 @@ internal object LiveTvCloudSync {
     }
 
     private suspend fun callOnce(uid: String, method: String, path: String, body: JsonObject?): Reply {
-        val token = tokenFor(uid)
-            ?: return Reply(401, null)
+        val config = ServerConfigurationRepository.active.value
+        val local = localSyncBase(config)
+        val official = isOfficialServer(config)
+        val url = when {
+            local != null -> local + path
+            official -> CLOUD_URL + ForkService.syncPath(path)
+            else -> return Reply(401, null)
+        }
+        val token = tokenFor(uid) ?: return Reply(401, null)
+        if (ServerConfigurationRepository.active.value != config) return Reply(401, null)
         val headers = buildMap<String, String> {
             put("Authorization", "Bearer $token")
-            put("apikey", ServerConfigurationRepository.active.value.publishableKey)
+            put("apikey", config.publishableKey)
             put("Accept", "application/json")
             if (body != null) put("Content-Type", "application/json; charset=utf-8")
-            if (ForkService.hasKey) put(ForkService.HEADER, ForkService.appKey)
+            if (official && ForkService.hasKey) put(ForkService.HEADER, ForkService.appKey)
         }
         val response = httpRequestRaw(
             method = method,
-            url = CLOUD_URL + ForkService.syncPath(path),
+            url = url,
             headers = headers,
             body = body?.toString().orEmpty(),
             followRedirects = false,

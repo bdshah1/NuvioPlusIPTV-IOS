@@ -5,6 +5,8 @@ on:
     branches: [local-ios]
     paths:
       - .github/workflows/build-local-ios.yml
+      - composeApp/**
+      - iosApp/**
 
 permissions:
   contents: read
@@ -41,14 +43,14 @@ jobs:
       - name: Compile the unsigned app
         run: |
           set -euo pipefail
-          xcodebuild -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration Release \
+          xcodebuild -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration Debug \
             -jobs 2 -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/nuvio-derived-data" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= build
       - name: Validate and package the app and widget
         run: |
           set -euo pipefail
-          app="$RUNNER_TEMP/nuvio-derived-data/Build/Products/Release-iphoneos/Nuvio.app"
+          app="$RUNNER_TEMP/nuvio-derived-data/Build/Products/Debug-iphoneos/Nuvio.app"
           widget="$app/PlugIns/DownloadsWidgetExtension.appex"
           for bundle in "$app" "$widget"; do
             plist="$bundle/Info.plist"

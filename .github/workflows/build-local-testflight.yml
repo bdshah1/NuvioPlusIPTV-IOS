@@ -1,0 +1,184 @@
+name: Build Nuvio Home for internal TestFlight
+
+on:
+  push:
+    tags: ['nuvio-home-ios-testflight-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nuvio-home-testflight
+
+jobs:
+  upload:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    environment: nuvio-home-testflight
+    env:
+      BUNDLE_ID: bid.shahus.nuviohome.ios
+      APPLE_TEAM_ID: B5G7KQN99V
+      NUVIO_IOS_DISTRIBUTION: appstore
+      NUVIO_SUPABASE_URL: https://nuvio-apps.shahus.bid
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the tagged source
+        run: git merge-base --is-ancestor HEAD origin/local-ios
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Prepare sources and release build tools
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -d "$sdk_root"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          chmod +x gradlew
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          bundle = os.environ["BUNDLE_ID"]
+          team = os.environ["APPLE_TEAM_ID"]
+          project_path = Path("iosApp/iosApp.xcodeproj/project.pbxproj")
+          project = project_path.read_text()
+          signing = {
+              'CODE_SIGN_IDENTITY = "Apple Development";': 'CODE_SIGN_IDENTITY = "Apple Distribution";',
+              "CODE_SIGN_STYLE = Automatic;": "CODE_SIGN_STYLE = Manual;",
+              "DEVELOPMENT_TEAM = 8QBDZ766S3;": f"DEVELOPMENT_TEAM = {team};",
+          }
+          for before, after in signing.items():
+              if project.count(before) != 4:
+                  raise SystemExit(f"Review the upstream app and widget signing settings for {before}")
+              project = project.replace(before, after)
+          for suffix, profile in (("", "Nuvio Home iOS App Store"),
+                                  (".DownloadsWidgetExtension", "Nuvio Home Widget App Store")):
+              before = f"PRODUCT_BUNDLE_IDENTIFIER = com.nuvio.iptv.app{suffix};"
+              if project.count(before) != 2:
+                  raise SystemExit("Review the upstream bundle ID before signing.")
+              after = (f"PRODUCT_BUNDLE_IDENTIFIER = {bundle}{suffix};\n"
+                       f'\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = "{profile}";')
+              project = project.replace(before, after)
+          project_path.write_text(project)
+          for path in (Path("iosApp/Configuration/Config.xcconfig"), Path("iosApp/iosApp/Info.plist")):
+              path.write_text(path.read_text().replace("com.nuvio.iptv.app", bundle))
+
+          # Use the same optimized Kotlin/Native link settings as the upstream Release job.
+          catalog = Path("gradle/libs.versions.toml")
+          catalog.write_text(re.sub(r'(?m)^kotlin = "2\.4\.10"$', 'kotlin = "2.4.21"', catalog.read_text()))
+          properties = Path("gradle.properties")
+          source = properties.read_text()
+          values = {
+              "org.gradle.jvmargs": "-Xmx12g -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=1024m",
+              "kotlin.daemon.jvmargs": "-Xmx5120M",
+              "org.gradle.workers.max": "1",
+              "kotlin.native.binary.enableReleaseBinaryCache": "true",
+              "kotlin.internal.native.enableReleaseBinaryCache": "true",
+          }
+          for key, value in values.items():
+              source = re.sub(rf"(?m)^{re.escape(key)}=.*\n?", "", source)
+              source += f"\n{key}={value}\n"
+          properties.write_text(source)
+          PY
+          ./scripts/prepare-ios-dependencies.sh
+          xcodebuild -resolvePackageDependencies -project iosApp/iosApp.xcodeproj -scheme iosApp
+      - name: Install the distribution identity and profiles
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          APP_PROFILE_BASE64: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
+          WIDGET_PROFILE_BASE64: ${{ secrets.IOS_WIDGET_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${CERTIFICATE_BASE64:?}" "${CERTIFICATE_PASSWORD:?}" "${APP_PROFILE_BASE64:?}" "${WIDGET_PROFILE_BASE64:?}"
+          keychain="$RUNNER_TEMP/nuvio-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 10800 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          printf '%s' "$CERTIFICATE_BASE64" | base64 -D > "$RUNNER_TEMP/distribution.p12"
+          security import "$RUNNER_TEMP/distribution.p12" -f pkcs12 -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/distribution.p12"
+          curl --fail --silent --show-error https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer \
+            --output "$RUNNER_TEMP/apple-wwdr-g3.cer"
+          security import "$RUNNER_TEMP/apple-wwdr-g3.cer" -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          security find-identity -v -p codesigning "$keychain" | grep -F "Apple Distribution"
+          profiles="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          mkdir -p "$profiles"
+          install_profile() {
+            local encoded="$1" expected_id="$2" file="$RUNNER_TEMP/nuvio.mobileprovision"
+            printf '%s' "$encoded" | base64 -D > "$file"
+            security cms -D -i "$file" > "$RUNNER_TEMP/nuvio-profile.plist"
+            local uuid app_id
+            uuid=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/nuvio-profile.plist")
+            app_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/nuvio-profile.plist")
+            test "$app_id" = "$APPLE_TEAM_ID.$expected_id"
+            mv "$file" "$profiles/$uuid.mobileprovision"
+          }
+          install_profile "$APP_PROFILE_BASE64" "$BUNDLE_ID"
+          install_profile "$WIDGET_PROFILE_BASE64" "$BUNDLE_ID.DownloadsWidgetExtension"
+      - name: Archive the app and widget
+        env:
+          NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_BACKEND_KEY }}
+        run: |
+          set -euo pipefail
+          : "${NUVIO_SUPABASE_ANON_KEY:?}"
+          ./gradlew --console=plain :composeApp:linkReleaseFrameworkIosArm64
+          build_number="$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))"
+          archive="$RUNNER_TEMP/Nuvio.xcarchive"
+          xcodebuild -quiet -jobs 2 -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/nuvio-derived-data" \
+            -archivePath "$archive" MARKETING_VERSION=1.1.0 CURRENT_PROJECT_VERSION="$build_number" archive
+          app="$archive/Products/Applications/Nuvio.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "$BUNDLE_ID"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/PlugIns/DownloadsWidgetExtension.appex/Info.plist")" = "$BUNDLE_ID.DownloadsWidgetExtension"
+          codesign --verify --deep --strict "$app"
+      - name: Upload to TestFlight Internal Only
+        env:
+          ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${ASC_KEY_BASE64:?}" "${ASC_KEY_ID:?}" "${ASC_ISSUER_ID:?}"
+          auth_key="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          printf '%s' "$ASC_KEY_BASE64" | base64 -D > "$auth_key"
+          trap 'rm -f "$auth_key"' EXIT
+          python3 - <<'PY'
+          import os
+          import plistlib
+          from pathlib import Path
+
+          bundle = os.environ["BUNDLE_ID"]
+          options = {
+              "method": "app-store-connect",
+              "destination": "upload",
+              "signingStyle": "manual",
+              "signingCertificate": "Apple Distribution",
+              "teamID": os.environ["APPLE_TEAM_ID"],
+              "manageAppVersionAndBuildNumber": False,
+              "testFlightInternalTestingOnly": True,
+              "provisioningProfiles": {
+                  bundle: "Nuvio Home iOS App Store",
+                  bundle + ".DownloadsWidgetExtension": "Nuvio Home Widget App Store",
+              },
+          }
+          (Path(os.environ["RUNNER_TEMP"]) / "NuvioTestFlight.plist").write_bytes(plistlib.dumps(options))
+          PY
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Nuvio.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/NuvioTestFlight.plist" -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates -authenticationKeyPath "$auth_key" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"

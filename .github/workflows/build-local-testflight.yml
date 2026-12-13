@@ -156,6 +156,46 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "$BUNDLE_ID"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/PlugIns/DownloadsWidgetExtension.appex/Info.plist")" = "$BUNDLE_ID.DownloadsWidgetExtension"
           codesign --verify --deep --strict "$app"
+      - name: Prepare the ONNX Runtime framework for App Store validation
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/Nuvio.xcarchive/Products/Applications/Nuvio.app"
+          framework="$app/Frameworks/onnxruntime.framework"
+          framework_binary="$framework/onnxruntime"
+          binary_info=$(xcrun vtool -arch arm64 -show-build "$framework_binary")
+          platform=$(awk '$1 == "platform" { print $2 }' <<< "$binary_info")
+          binary_min=$(awk '$1 == "minos" { print $2 }' <<< "$binary_info")
+          test "$platform" = IOS
+          python3 - "$app/Info.plist" "$framework/Info.plist" "$binary_min" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          app_plist, framework_plist = map(Path, sys.argv[1:3])
+          app_min = plistlib.loads(app_plist.read_bytes())["MinimumOSVersion"]
+          binary_min = sys.argv[3]
+
+          def version(text):
+              parts = tuple(int(part) for part in text.split("."))
+              return parts + (0,) * (3 - len(parts))
+
+          if version(binary_min) > version(app_min):
+              raise SystemExit(f"ONNX Runtime needs iOS {binary_min}, above the app's iOS {app_min} target.")
+          metadata = plistlib.loads(framework_plist.read_bytes())
+          metadata["MinimumOSVersion"] = app_min
+          metadata["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
+          metadata["DTPlatformName"] = "iphoneos"
+          framework_plist.write_bytes(plistlib.dumps(metadata))
+          print(f"Verified ONNX Runtime's iOS {binary_min} binary for the app's iOS {app_min} target.")
+          PY
+          keychain="$RUNNER_TEMP/nuvio-signing.keychain-db"
+          identity=$(security find-identity -v -p codesigning "$keychain" | grep -F 'Apple Distribution:' | grep -F "($APPLE_TEAM_ID)" | awk '{print $2}')
+          test "${#identity}" -eq 40
+          for item in "$framework" "$app"; do
+            codesign --force --sign "$identity" --keychain "$keychain" --timestamp=none \
+              --preserve-metadata=identifier,entitlements,requirements,flags,runtime "$item"
+          done
+          codesign --verify --deep --strict "$app"
       - name: Upload to TestFlight Internal Only
         env:
           ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}

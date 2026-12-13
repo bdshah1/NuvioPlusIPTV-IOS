@@ -19,7 +19,7 @@ enum class TraktAuthFlow {
     LOOPBACK_PKCE,
 }
 
-internal const val TRAKT_AUTHORIZE_URL = "https://trakt.tv/oauth/authorize"
+internal const val TRAKT_AUTHORIZE_URL = "https://auth.trakt.tv/oauth/authorize"
 internal const val TRAKT_MAX_POLL_INTERVAL_SECONDS = 60
 internal const val TRAKT_SLOW_DOWN_STEP_SECONDS = 5
 internal const val TRAKT_LOOPBACK_TIMEOUT_MS = 10L * 60L * 1_000L

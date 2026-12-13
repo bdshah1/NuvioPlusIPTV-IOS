@@ -38,6 +38,7 @@ import kotlinx.coroutines.runBlocking
 
 object TraktAuthRepository : TrackingAuthProvider {
     private const val BASE_URL = "https://api.trakt.tv"
+    private const val AUTH_BASE_URL = "https://auth.trakt.tv"
     private const val API_VERSION = "2"
 
     private val log = Logger.withTag("TraktAuth")
@@ -335,7 +336,7 @@ object TraktAuthRepository : TrackingAuthProvider {
         return runCatching {
             httpRequestRaw(
                 method = "POST",
-                url = "$BASE_URL/oauth/device/code",
+                url = "$AUTH_BASE_URL/oauth/device/code",
                 body = body,
                 headers = oauthHeaders(),
             )
@@ -389,7 +390,7 @@ object TraktAuthRepository : TrackingAuthProvider {
             val response = runCatching {
                 httpRequestRaw(
                     method = "POST",
-                    url = "$BASE_URL/oauth/device/token",
+                    url = "$AUTH_BASE_URL/oauth/device/token",
                     body = body,
                     headers = oauthHeaders(),
                 )
@@ -561,7 +562,7 @@ object TraktAuthRepository : TrackingAuthProvider {
         val response = runCatching {
             httpRequestRaw(
                 method = "POST",
-                url = "$BASE_URL/oauth/token",
+                url = "$AUTH_BASE_URL/oauth/token",
                 body = body,
                 headers = oauthHeaders(),
             )
@@ -634,7 +635,7 @@ object TraktAuthRepository : TrackingAuthProvider {
             )
             runCatching {
                 httpPostJsonWithHeaders(
-                    url = "$BASE_URL/oauth/revoke",
+                    url = "$AUTH_BASE_URL/oauth/revoke",
                     body = body,
                     headers = emptyMap(),
                 )
@@ -674,7 +675,7 @@ object TraktAuthRepository : TrackingAuthProvider {
         val response = runCatching {
             httpRequestRaw(
                 method = "POST",
-                url = "$BASE_URL/oauth/token",
+                url = "$AUTH_BASE_URL/oauth/token",
                 body = body,
                 headers = mapOf(
                     "Accept" to "application/json",

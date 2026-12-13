@@ -143,6 +143,7 @@ jobs:
       - name: Archive the app and widget
         env:
           NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_BACKEND_KEY }}
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
         run: |
           set -euo pipefail
           : "${NUVIO_SUPABASE_ANON_KEY:?}"

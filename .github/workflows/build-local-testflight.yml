@@ -43,6 +43,7 @@ jobs:
           chmod +x gradlew
           python3 - <<'PY'
           import os
+          import plistlib
           import re
           from pathlib import Path
 
@@ -70,6 +71,12 @@ jobs:
           project_path.write_text(project)
           for path in (Path("iosApp/Configuration/Config.xcconfig"), Path("iosApp/iosApp/Info.plist")):
               path.write_text(path.read_text().replace("com.nuvio.iptv.app", bundle))
+
+          # Build 301's internal-only, non-France declaration cleared TestFlight with this value.
+          info_path = Path("iosApp/iosApp/Info.plist")
+          info = plistlib.loads(info_path.read_bytes())
+          info["ITSAppUsesNonExemptEncryption"] = False
+          info_path.write_bytes(plistlib.dumps(info, sort_keys=False))
 
           # Use the same optimized Kotlin/Native link settings as the upstream Release job.
           catalog = Path("gradle/libs.versions.toml")
